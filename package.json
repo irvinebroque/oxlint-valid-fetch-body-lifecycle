@@ -1,0 +1,44 @@
+{
+  "name": "oxlint-valid-fetch-body-lifecycle",
+  "version": "0.1.0",
+  "description": "Oxlint plugin preventing double Fetch Request/Response body reads, post-read clones, and unowned body clones across awaits",
+  "type": "module",
+  "license": "MIT",
+  "author": "Brendan Irvine-Broque",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/irvinebroque/oxlint-valid-fetch-body-lifecycle.git"
+  },
+  "homepage": "https://github.com/irvinebroque/oxlint-valid-fetch-body-lifecycle#readme",
+  "bugs": {
+    "url": "https://github.com/irvinebroque/oxlint-valid-fetch-body-lifecycle/issues"
+  },
+  "exports": "./src/index.mjs",
+  "main": "./src/index.mjs",
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "oxlint",
+    "oxlint-plugin",
+    "oxc",
+    "linter",
+    "fetch",
+    "request",
+    "response",
+    "streams",
+    "web-streams",
+    "body"
+  ],
+  "peerDependencies": {
+    "oxlint": ">=1.0.0"
+  },
+  "devDependencies": {
+    "oxlint": "^1.97.0"
+  }
+}
