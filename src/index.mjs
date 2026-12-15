@@ -1,21 +1,17 @@
 import { propertyName } from './ast.mjs';
 import { owner, reaches, same, typed } from './flow.mjs';
-import { binding, globalName, mayEscapeLetter, origin, unwrap } from './value-origin.mjs';
+import { noUnconsumedFetchBody } from './no-unconsumed-fetch-body.mjs';
+import {
+  binding,
+  fetchCall,
+  globalName,
+  mayEscapeLetter,
+  methods,
+  origin,
+  unwrap,
+} from './value-origin.mjs';
 
-const methods = new Set(['text', 'json', 'arrayBuffer', 'bytes', 'blob', 'formData']);
 const bodies = ['Request', 'Response'];
-
-function fetchCall(source, call) {
-  if (call?.type !== 'CallExpression') {
-    return false;
-  }
-  const callee = origin(source, call.callee);
-  return (
-    globalName(source, callee) === 'fetch' ||
-    (propertyName(callee) === 'fetch' &&
-      ['globalThis', 'self', 'window'].includes(globalName(source, origin(source, callee.object))))
-  );
-}
 
 function typedBody(source, expr) {
   let current = unwrap(expr);
@@ -335,7 +331,12 @@ export const rule = {
   },
 };
 
+export { noUnconsumedFetchBody };
+
 export default {
   meta: { name: 'oxlint-valid-fetch-body-lifecycle' },
-  rules: { 'valid-fetch-body-lifecycle': rule },
+  rules: {
+    'valid-fetch-body-lifecycle': rule,
+    'no-unconsumed-fetch-body': noUnconsumedFetchBody,
+  },
 };

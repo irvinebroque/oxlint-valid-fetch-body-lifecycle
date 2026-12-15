@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import plugin, { rule } from '../src/index.mjs';
+import plugin, { noUnconsumedFetchBody, rule } from '../src/index.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const oxlintBin =
@@ -13,7 +13,7 @@ const oxlintBin =
     ? join(root, 'node_modules/.bin/oxlint')
     : 'oxlint');
 
-function lintCases(t, cases) {
+function lintCases(t, cases, ruleName = 'valid-fetch-body-lifecycle') {
   const dir = mkdtempSync(join(tmpdir(), 'oxlint-valid-fetch-body-lifecycle-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const configPath = join(dir, '.oxlintrc.json');
@@ -23,7 +23,7 @@ function lintCases(t, cases) {
       categories: { correctness: 'off' },
       jsPlugins: [join(root, 'src/index.mjs')],
       rules: {
-        'oxlint-valid-fetch-body-lifecycle/valid-fetch-body-lifecycle': 'error',
+        [`oxlint-valid-fetch-body-lifecycle/${ruleName}`]: 'error',
       },
     }),
   );
@@ -42,7 +42,7 @@ function lintCases(t, cases) {
   const parsed = JSON.parse(result.stdout);
   const byFile = new Map(files.map((file) => [file, []]));
   for (const diag of parsed.diagnostics) {
-    assert.equal(diag.code, 'oxlint-valid-fetch-body-lifecycle(valid-fetch-body-lifecycle)');
+    assert.equal(diag.code, `oxlint-valid-fetch-body-lifecycle(${ruleName})`);
     const list = byFile.get(diag.filename);
     assert.ok(list, `Unexpected file in diagnostics: ${diag.filename}`);
     list.push(diag);
@@ -56,6 +56,7 @@ function lintCases(t, cases) {
 test('exports plugin metadata and standalone rule', () => {
   assert.equal(plugin.meta.name, 'oxlint-valid-fetch-body-lifecycle');
   assert.equal(plugin.rules['valid-fetch-body-lifecycle'], rule);
+  assert.equal(plugin.rules['no-unconsumed-fetch-body'], noUnconsumedFetchBody);
 });
 
 test('flags double body consumption and post-read clones', (t) => {
@@ -210,6 +211,116 @@ test('allows safe body consumption and owned clone patterns', (t) => {
     },
   ]);
 
+  for (const item of results) {
+    assert.deepEqual(item.diagnostics, [], item.name);
+  }
+});
+
+function lintFetchBodies(t, bodies) {
+  const cases = bodies.map((body) => ({
+    name: body,
+    code: `async function run(url, env, flag) { ${body} }`,
+  }));
+  return lintCases(t, cases, 'no-unconsumed-fetch-body');
+}
+
+test('flags discarded fetches and metadata-only uses, including aliases', (t) => {
+  const results = lintFetchBodies(t, [
+    'fetch(url);',
+    'await fetch(url);',
+    'void fetch(url).catch(log);',
+    'return fetch(url).then(r => r.status);',
+    'return fetch(url).then(() => null);',
+    'return fetch(url).then(r => { if (!r.ok) throw error; return r.json(); });',
+    'const res = await globalThis.fetch(url); return res.ok;',
+    'const res = await env.MY_SERVICE.fetch(url); log(res.headers.get("x"));',
+    'const send = globalThis.fetch; return (await send(url)).status;',
+    'const pending = fetch(url); const res = await pending; const a = res!; log(a.statusText);',
+    'const { status, headers } = await fetch(url); return { status, headers };',
+    'const res = await fetch(url); return new Response(null, res);',
+    'const res = await fetch(url); return res.clone().text();',
+    'const res = await fetch(url); { const res = other; await res.text(); }',
+    'await fetch(url, { method: "POST" });',
+  ]);
+  for (const item of results) {
+    assert.equal(item.diagnostics.length, 1, item.name);
+    assert.match(item.diagnostics[0].message, /unconsumed/u, item.name);
+  }
+});
+
+test('reports once per abandoned fetch, including early exits and fallthrough', (t) => {
+  const results = lintFetchBodies(
+    t,
+    [
+      'if (!r.ok) throw new Error("bad"); return r.json();',
+      'if (!r.ok) return r.status; return r.text();',
+      'if (flag) return; await r.body?.cancel();',
+      'switch (r.status) { case 200: return r.json(); default: throw error; }',
+      'switch (r.status) { case 500: return null; default: return r.json(); }',
+      'switch (r.status) { case 200: await r.json(); break; }',
+      'if (r.ok) await r.json();',
+      'if (flag) return r; if (r.ok) return r.bytes();',
+      'return r.ok ? r.text() : null;',
+      'flag && await r.text();',
+      'try { if (!r.ok) return; return r.json(); } finally { log(r.status); }',
+      'try { throw error; } catch { return r.status; }',
+      'try { return r.status; } finally { if (flag) await r.body?.cancel(); }',
+      'const other = await fetch(url); return other.json();',
+    ].map((body) => `const r = await fetch(url); ${body}`),
+  );
+  for (const item of results) {
+    assert.equal(item.diagnostics.length, 1, item.name);
+    const span = item.diagnostics[0].labels[0].span;
+    assert.equal(span.offset, item.code.indexOf('fetch(url)'), item.name);
+  }
+});
+
+test('allows reads, cancellation, ownership transfers and mutually exclusive branches', (t) => {
+  const results = lintFetchBodies(t, [
+    'return fetch(url);',
+    'return (await fetch(url)).bytes();',
+    'return fetch(url).then(r => r.json());',
+    'return fetch(url).then(r => r);',
+    'return fetch(url).then(decode);',
+    'const r = await fetch(url); for await (const chunk of r.body) { log(chunk); }',
+    'const r = await fetch(url); if (r.body && !r.bodyUsed) await r.body.cancel();',
+    'const r = await fetch(url); switch (r.status) { case 200: return r.json(); default: return r; }',
+    'const r = await fetch(url); switch (r.status) { case 200: break; default: return r; } return r.json();',
+    'const p = fetch(url); const r = await p; return r;',
+    'const r = await env.MY_SERVICE.fetch(url); return new Response(r.body, r);',
+    'const r = await fetch(url); const alias = r as Response; return decode(alias);',
+    'const r = await fetch(url); const stream = r.body; await stream?.cancel();',
+    'const {body: stream} = await fetch(url); await stream?.pipeTo(output);',
+    'const r = await fetch(url); if (r.body) await r.body.cancel();',
+    'const r = await fetch(url); if (!r.body) return; return r.body.getReader();',
+    'const r = await fetch(url); if (r.status === 204) return; return r.json();',
+    'const r = await fetch(url); if (r.ok) return r.json(); await r.body?.cancel();',
+    'const r = await fetch(url); if (!r.ok) { await r.body?.cancel(); throw error; } return r;',
+    'const r = await fetch(url); if (flag) await r.text(); else await r.arrayBuffer();',
+    'const r = await fetch(url); if (flag) await r.json(); if (!flag) await r.text();',
+    'const r = await fetch(url); if (r.ok) await r.text(); if (!r.ok) await r.body?.cancel();',
+    'const r = await fetch(url); return flag ? r.blob() : r.formData();',
+    'const r = await fetch(url); try { if (flag) throw error; return; } finally { await r.body?.cancel(); }',
+    'const r = await fetch(url); try { return r.status; } finally { if (!r.bodyUsed) void r.body?.cancel(); }',
+    'const r = await fetch(url); try { throw error; } catch { await r.body?.cancel(); }',
+    'if (flag) { const r = await fetch(url); return r.json(); }',
+  ]);
+  for (const item of results) {
+    assert.deepEqual(item.diagnostics, [], item.name);
+  }
+});
+
+test('ignores explicit HEAD requests, shadowed fetches and unrelated objects', (t) => {
+  const results = lintFetchBodies(t, [
+    'await fetch(url, {method: "HEAD"});',
+    'const options = {method: "head"}; await env.SERVICE.fetch(url, options);',
+    'await fetch(new Request(url, { method: "HEAD" }));',
+    'function fetch(url) { return url; } await fetch(url);',
+    'const globalThis = client; await globalThis.fetch(url);',
+    'await client.fetch(url);',
+    'await db.table.fetch(url);',
+    'const res: Response = await request(url); return res.status;',
+  ]);
   for (const item of results) {
     assert.deepEqual(item.diagnostics, [], item.name);
   }
