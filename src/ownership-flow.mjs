@@ -1,4 +1,4 @@
-import { contains, owner } from './flow.mjs';
+import { contains } from './flow.mjs';
 import { propertyName } from './ast.mjs';
 import { binding, origin, unwrap } from './value-origin.mjs';
 
@@ -21,13 +21,16 @@ function union(left, right) {
   return [new Map(shared)];
 }
 
+function append(joined, result) {
+  for (const kind in result) {
+    if (result[kind]) joined[kind] = union(joined[kind], result[kind]);
+  }
+  return joined;
+}
+
 function merge(...results) {
   const joined = {};
-  for (const result of results) {
-    for (const [kind, paths] of Object.entries(result)) {
-      if (paths) joined[kind] = union(joined[kind], paths);
-    }
-  }
+  for (const result of results) append(joined, result);
   return joined;
 }
 
@@ -78,13 +81,38 @@ function compare(source, values, paths, left, operator, right, truth) {
   return paths;
 }
 
-export function canAbandon(source, start, { handoffs, returns, values, parameter, calls, loops }) {
-  const scope = owner(start);
-  const relevant = new Set();
+export function canAbandon(
+  source,
+  start,
+  { handoffs, returns, values, parameter, calls, loops, scope, prefixes },
+) {
+  let first = start.range[0];
+  let last = start.range[1];
+  // Most wrappers (await, variable declaration, expression statement) have
+  // only one relevant child. Store that route; null denotes a join or leaf.
+  const relevant = new Map();
   for (const event of [start, ...handoffs, ...returns, ...calls.keys()]) {
     if (!contains(scope, event)) return false;
-    for (let node = event; node !== scope && !relevant.has(node); node = node.parent) {
-      relevant.add(node);
+    first = Math.min(first, event.range[0]);
+    last = Math.max(last, event.range[1]);
+    if (!parameter && contains(event, start)) {
+      if (handoffs.has(event)) return false;
+      if (returns.has(event)) {
+        // An enclosing finally may override even a direct return of fetch().
+        let node = event;
+        while (node !== scope && node.type !== 'TryStatement') node = node.parent;
+        if (node === scope) return false;
+      }
+    }
+    if (relevant.has(event)) continue;
+    relevant.set(event, null);
+    for (let child = event; child !== scope; child = child.parent) {
+      const parent = child.parent;
+      if (relevant.has(parent)) {
+        relevant.set(parent, null);
+        break;
+      }
+      relevant.set(parent, child);
     }
   }
 
@@ -141,13 +169,15 @@ export function canAbandon(source, start, { handoffs, returns, values, parameter
     return record(paths, key, truth);
   }
 
-  function sequence(nodes, paths) {
-    let result = { next: paths };
-    for (const node of nodes) {
-      if (!result.next) break;
-      const next = visit(node, result.next);
-      delete result.next;
-      result = merge(result, next);
+  function sequence(nodes, paths, from = 0, through) {
+    const result = { next: paths };
+    for (let i = from; result.next && i < nodes.length; i++) {
+      const next = visit(nodes[i], result.next);
+      // Only fallthrough proceeds to the next statement. Keep accumulated
+      // abrupt completions without copying the whole result at each step.
+      result.next = undefined;
+      append(result, next);
+      if (through && nodes[i].range[1] >= through) break;
     }
     return result;
   }
@@ -293,7 +323,9 @@ export function canAbandon(source, start, { handoffs, returns, values, parameter
         return body;
       }
       default: {
-        if (!relevant.has(node)) return { next: paths };
+        const route = relevant.get(node);
+        if (route === undefined) return { next: paths };
+        if (route) return visit(route, paths);
         const children = source.visitorKeys[node.type].flatMap((key) => node[key]);
         return sequence(
           children.filter((child) => relevant.has(child)),
@@ -304,7 +336,36 @@ export function canAbandon(source, start, { handoffs, returns, values, parameter
   }
 
   const root = scope.type === 'Program' ? scope : scope.body;
-  const initial = parameter ? record([new Map()], pending, true) : [new Map()];
-  const result = visit(root, initial);
+  let result;
+  if (
+    !parameter &&
+    (root.type === 'BlockStatement' || root.type === 'Program') &&
+    root.body.length > 2
+  ) {
+    // Before the first resource-specific event, flow depends only on the
+    // enclosing function. Cache its fallthrough paths (including guards and
+    // unreachable code), never the result of analyzing the previous fetch.
+    // Hoisted callbacks can refer to this body before its declaration.
+    for (const value of values.keys()) {
+      first = Math.min(first, value.range[0]);
+      last = Math.max(last, value.range[1]);
+    }
+    for (const loop of loops.keys()) last = Math.max(last, loop.range[1]);
+    let prefix = prefixes.get(root);
+    if (!prefix || prefix.end > first) {
+      prefix = { end: -1, index: 0, paths: [new Map()] };
+      prefixes.set(root, prefix);
+    }
+    while (prefix.paths && root.body[prefix.index]?.range[1] <= first) {
+      const statement = root.body[prefix.index++];
+      prefix.paths = visit(statement, prefix.paths).next;
+      prefix.end = statement.range[1];
+    }
+    // Once this complete root statement (including any finally) finishes,
+    // no later statement can discharge a remaining ownership obligation.
+    result = sequence(root.body, prefix.paths, prefix.index, last);
+  } else {
+    result = visit(root, parameter ? record([new Map()], pending, true) : [new Map()]);
+  }
   return Object.entries(result).some(([kind, paths]) => kind !== 'transfer' && active(paths));
 }

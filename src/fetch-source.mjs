@@ -49,7 +49,7 @@ function stableDeclaration(variable) {
 // For Workers only, env is a conventional root even when it is a parameter.
 function path(source, expression, workers = false) {
   const keys = [];
-  const seen = new Set();
+  let seen;
   let node = unwrap(expression);
   while (node) {
     if (node.type === 'MemberExpression') {
@@ -59,11 +59,12 @@ function path(source, expression, workers = false) {
     }
     if (workers && node.type === 'ThisExpression') return ['this', ...keys.reverse()];
     if (node.type !== 'Identifier') break;
+    if (workers && node.name === 'env') return [node.name, ...keys.reverse()];
     const variable = runtimeBinding(source, node);
-    if (!variable || (workers && node.name === 'env')) return [node.name, ...keys.reverse()];
+    if (!variable) return [node.name, ...keys.reverse()];
     const decl = stableDeclaration(variable);
-    if (!decl || seen.has(variable)) break;
-    seen.add(variable);
+    if (!decl || seen?.has(variable)) break;
+    (seen ??= new Set()).add(variable);
     if (decl.id.type === 'ObjectPattern') {
       const prop = decl.id.properties.find((p) => p.value?.name === node.name);
       if (!prop) break;
@@ -168,12 +169,51 @@ function isHead(source, call) {
   return false;
 }
 
-export function isOutboundFetch(source, call) {
-  if (call?.type !== 'CallExpression') return false;
-  const parts = path(source, call.callee, true);
+// Syntactic over-approximation of path(): stable aliases can only come from
+// variable declarators. Keep computed keys until we can resolve their value.
+function possibleKey(node) {
+  const name = propertyName(node);
+  return name === 'fetch' || name === undefined;
+}
+
+export function possibleFetch(callee) {
+  const node = unwrap(callee);
+  return node?.type === 'Identifier' || (node?.type === 'MemberExpression' && possibleKey(node));
+}
+
+export function collectAlias(node, aliases) {
+  if (!node.init || !['const', 'let'].includes(node.parent.kind)) return;
+  if (node.id.type === 'Identifier') {
+    if (possibleFetch(node.init)) aliases.add(node.id.name);
+  } else if (node.id.type === 'ObjectPattern') {
+    for (const prop of node.id.properties) {
+      if (prop.value?.type === 'Identifier' && possibleKey(prop)) aliases.add(prop.value.name);
+    }
+  }
+}
+
+export function isOutboundFetch(source, call, aliases, callees) {
+  const callee = unwrap(call.callee);
+  // Identifier resolution is stable within a lexical scope. HEAD, including
+  // writes to the options object, is deliberately checked at each call site.
+  let known;
+  if (callee.type === 'Identifier') {
+    if (!aliases.has(callee.name)) return false;
+    const scope = source.getScope(callee);
+    known = callees.get(scope);
+    if (!known) {
+      known = new Map();
+      callees.set(scope, known);
+    }
+    const match = known.get(callee.name);
+    if (match !== undefined) return match && !isHead(source, call);
+  }
+  const parts = path(source, callee, true);
   const service =
     parts.at(-1) === 'fetch' &&
     ((parts.length === 3 && parts[0] === 'env') ||
       (parts.length === 4 && parts[0] === 'this' && parts[1] === 'env'));
-  return (globalKey(parts) === 'fetch' || service) && !isHead(source, call);
+  const match = globalKey(parts) === 'fetch' || service;
+  known?.set(callee.name, match);
+  return match && !isHead(source, call);
 }

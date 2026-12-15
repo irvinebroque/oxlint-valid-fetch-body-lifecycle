@@ -626,3 +626,67 @@ test('distinguishes a conditional acquisition from a conditional use of an exist
     ['this.ctx.waitUntil(fetch(url));', 'this.ctx.waitUntil(fetch(url).then(r => r.text()));'],
   ]);
 });
+
+test('resolves late and shadowed fetch aliases in their own lexical scopes', (t) => {
+  checkOwnershipPairs(t, [
+    [
+      'const run = async () => (await send(url)).status; const send = fetch; return run();',
+      'const run = async () => (await send(url)).status; const send = client.fetch; return run();',
+    ],
+    [
+      'const key = "fetch"; const { [key]: get } = globalThis; await get!(url);',
+      'const key = "read"; const { [key]: get } = globalThis; await get!(url);',
+    ],
+    [
+      String.raw`const s\u0065nd = globalThis.f\u0065tch; await (send as typeof fetch)(url);`,
+      String.raw`const s\u0065nd = other.f\u0065tch; await (send as typeof fetch)(url);`,
+    ],
+    [
+      'const send = fetch; { const send = other; await send(url); } await send(url);',
+      'const send = fetch; await (await send(url)).text(); { const send = other; await send(url); }',
+    ],
+    [
+      'const init = { method: "HEAD" }; await fetch(url, init); init.method = "GET"; await fetch(url, init);',
+      'const init = { method: "GET" }; await (await fetch(url, init)).json(); init.method = "HEAD"; await fetch(url, init);',
+    ],
+  ]);
+});
+
+test('keeps reachability, deferred calls and finalizers independent between fetches', (t) => {
+  const first = 'const a = await fetch(url); await a.text();';
+  checkOwnershipPairs(
+    t,
+    [
+      [
+        'if (flag) return; const r = await fetch(url); if (flag) return r;',
+        'if (flag) return; const r = await fetch(url); if (!flag) return r;',
+      ],
+      [
+        'if (flag) return; await fetch(url);',
+        'if (flag) return; if (!flag) return; await fetch(url);',
+      ],
+      [
+        'try { return fetch(url); } finally { if (flag) return null; }',
+        'try { return fetch(url); } finally { log(flag); }',
+      ],
+      [
+        'const r = await fetch(url); const read = () => r.json(); if (flag) return read();',
+        'const r = await fetch(url); const read = () => r.json(); log(flag); return read();',
+      ],
+      [
+        'const r = await fetch(url); const stream = r.body.values({preventCancel:true}); for await (const x of stream) break;',
+        'const r = await fetch(url); const stream = r.body.values({preventCancel:true}); for await (const x of stream) log(x);',
+      ],
+    ].map((pair) => pair.map((body) => first + body)),
+  );
+  checkOwnershipPairs(t, [
+    [
+      'function read() { return later.json(); } ' +
+        first +
+        ' const later = await fetch(url); if (flag) return read();',
+      'function read() { return later.json(); } ' +
+        first +
+        ' const later = await fetch(url); return read();',
+    ],
+  ]);
+});
