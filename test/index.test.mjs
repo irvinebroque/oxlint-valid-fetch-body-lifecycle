@@ -325,3 +325,72 @@ test('ignores explicit HEAD requests, shadowed fetches and unrelated objects', (
     assert.deepEqual(item.diagnostics, [], item.name);
   }
 });
+
+// Each pair contrasts an unclaimed body with a nearly identical safe path.
+function checkOwnershipPairs(t, pairs) {
+  const results = lintFetchBodies(t, pairs.flat());
+  for (const [index, item] of results.entries()) {
+    assert.equal(item.diagnostics.length, index % 2 === 0 ? 1 : 0, item.name);
+  }
+}
+
+test('preserves reachability and opposite guards on pending paths', (t) => {
+  checkOwnershipPairs(t, [
+    ['if (true) await fetch(url);', 'if (false) await fetch(url);'],
+    ['if (flag) return; await fetch(url);', 'return; await fetch(url);'],
+    ['true && fetch(url);', 'false && fetch(url);'],
+    ['while (true) { await fetch(url); break; }', 'while (false) { await fetch(url); }'],
+    [
+      'if (flag) return; const r = await fetch(url); if (flag) return r;',
+      'if (flag) return; const r = await fetch(url); if (!flag) return r;',
+    ],
+  ]);
+});
+
+test('refines response conditions and runs finalizers before transferring a return', (t) => {
+  checkOwnershipPairs(
+    t,
+    [
+      ['if (200 === r.status) return; return r;', 'if (204 === r.status) return; return r;'],
+      ['if (null !== r.body) return; return r;', 'if (null === r.body) return; return r;'],
+      ['if (r.bodyUsed === true) return r;', 'if (r.bodyUsed === false) return r;'],
+      [
+        'if (flag && r.ok) return r;',
+        'if (flag && r.ok) await r.text(); if (!(flag && r.ok)) return r;',
+      ],
+      [
+        'if (r.status === 200) await r.text(); if (r.status !== 201) return r;',
+        'if (r.status === 200) await r.text(); if (r.status !== 200) return r;',
+      ],
+      [
+        'if (r.status >= 400) await r.text(); if (r.status < 399) return r;',
+        'if (r.status >= 400) await r.text(); if (400 > r.status) return r;',
+      ],
+      [
+        'switch (r.status) { case 403: case 304: return null; default: return r; }',
+        'switch (r.status) { case 204: case 304: return null; default: return r; }',
+      ],
+      [
+        'switch (r.ok) { case true: return r; }',
+        'switch (r.ok) { case true: return r; case false: return r.text(); }',
+      ],
+      [
+        'try { return r; } finally { if (flag) throw failure; }',
+        'try { return r; } finally { if (flag) { await r.body?.cancel(); throw failure; } }',
+      ],
+      [
+        'try { return r; } finally { if (flag) return null; }',
+        'try { return r.text(); } finally { if (flag) return null; }',
+      ],
+      [
+        'const read = () => r.text(); if (flag) return read(); return r.status;',
+        'const read = () => r.text(); if (flag) return read(); return r;',
+      ],
+      [
+        'function read() { return r.text(); }',
+        'function read() { return r.text(); } return read();',
+      ],
+      ['return (() => r.ok ? r.text() : 0)();', 'return (() => r.ok ? r.text() : r.json())();'],
+    ].map((pair) => pair.map((body) => `const r = await fetch(url); ${body}`)),
+  );
+});
