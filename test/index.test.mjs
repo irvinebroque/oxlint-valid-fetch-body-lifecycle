@@ -325,3 +325,304 @@ test('ignores explicit HEAD requests, shadowed fetches and unrelated objects', (
     assert.deepEqual(item.diagnostics, [], item.name);
   }
 });
+
+// Each pair contrasts an unclaimed body with a nearly identical safe path.
+function checkOwnershipPairs(t, pairs) {
+  const results = lintFetchBodies(t, pairs.flat());
+  for (const [index, item] of results.entries()) {
+    assert.equal(item.diagnostics.length, index % 2 === 0 ? 1 : 0, item.name);
+  }
+}
+
+test('preserves reachability and opposite guards on pending paths', (t) => {
+  checkOwnershipPairs(t, [
+    ['if (true) await fetch(url);', 'if (false) await fetch(url);'],
+    ['if (flag) return; await fetch(url);', 'return; await fetch(url);'],
+    ['true && fetch(url);', 'false && fetch(url);'],
+    ['for (const x of [1]) await fetch(url);', 'for (const x of []) await fetch(url);'],
+    ['while (true) { await fetch(url); break; }', 'while (false) { await fetch(url); }'],
+    [
+      'if (flag) return; const r = await fetch(url); if (flag) return r;',
+      'if (flag) return; const r = await fetch(url); if (!flag) return r;',
+    ],
+  ]);
+});
+
+test('refines response conditions and runs finalizers before transferring a return', (t) => {
+  checkOwnershipPairs(
+    t,
+    [
+      ['throw new Error(r.statusText);', 'throw r;'],
+      [
+        'try { throw r; } catch (e) { return e.status; }',
+        'try { throw r; } catch (e) { return e.text(); }',
+      ],
+      ['if (200 === r.status) return; return r;', 'if (204 === r.status) return; return r;'],
+      ['if (null !== r.body) return; return r;', 'if (null === r.body) return; return r;'],
+      ['if (r.bodyUsed === true) return r;', 'if (r.bodyUsed === false) return r;'],
+      [
+        'if (flag && r.ok) return r;',
+        'if (flag && r.ok) await r.text(); if (!(flag && r.ok)) return r;',
+      ],
+      [
+        'if (r.status === 200) await r.text(); if (r.status !== 201) return r;',
+        'if (r.status === 200) await r.text(); if (r.status !== 200) return r;',
+      ],
+      [
+        'if (r.status >= 400) await r.text(); if (r.status < 399) return r;',
+        'if (r.status >= 400) await r.text(); if (400 > r.status) return r;',
+      ],
+      [
+        'switch (r.status) { case 403: case 304: return null; default: return r; }',
+        'switch (r.status) { case 204: case 304: return null; default: return r; }',
+      ],
+      [
+        'switch (r.ok) { case true: return r; }',
+        'switch (r.ok) { case true: return r; case false: return r.text(); }',
+      ],
+      [
+        'try { return r; } finally { if (flag) throw failure; }',
+        'try { return r; } finally { if (flag) { await r.body?.cancel(); throw failure; } }',
+      ],
+      [
+        'try { return r; } finally { if (flag) return null; }',
+        'try { return r.text(); } finally { if (flag) return null; }',
+      ],
+      [
+        'const read = () => r.text(); if (flag) return read(); return r.status;',
+        'const read = () => r.text(); if (flag) return read(); return r;',
+      ],
+      [
+        'function read() { return r.text(); }',
+        'function read() { return r.text(); } return read();',
+      ],
+      ['return (() => r.ok ? r.text() : 0)();', 'return (() => r.ok ? r.text() : r.json())();'],
+    ].map((pair) => pair.map((body) => `const r = await fetch(url); ${body}`)),
+  );
+});
+
+test('tracks fulfillment values through handlers and static promise collections', (t) => {
+  checkOwnershipPairs(t, [
+    ['fetch(url).then(null, onError);', 'return fetch(url).then(null, onError);'],
+    ['fetch(url).then(undefined, onError);', 'fetch(url).then(r => r.text(), onError);'],
+    [
+      'return fetch(url).then(r => r).then(x => x.url);',
+      'return fetch(url).then(r => r).then(x => x.text());',
+    ],
+    [
+      'return fetch(url).then(r => r.body).then(b => b?.locked);',
+      'return fetch(url).then(r => r.body).then(b => b?.cancel());',
+    ],
+    [
+      'function inspect(x) { return x.ok; } return fetch(url).then(inspect);',
+      'function parse(x) { return x.json(); } return fetch(url).then(parse);',
+    ],
+    [
+      'const r = await Promise.resolve(fetch(url)); return r.status;',
+      'const r = await Promise.resolve(fetch(url)); return r;',
+    ],
+    [
+      'const [a,b] = await Promise.all([fetch(url),fetch(other)]); await a.text(); return b.status;',
+      'const [a,b] = await Promise.all([fetch(url),fetch(other)]); await a.text(); return b;',
+    ],
+    [
+      'const [item] = await Promise.allSettled([fetch(url)]); if (item.status === "fulfilled") return item.value.url;',
+      'const [item] = await Promise.allSettled([fetch(url)]); if (item.status === "fulfilled") return item.value.text();',
+    ],
+    [
+      'const rs = await Promise.all([url].map(x => fetch(x))); return rs.map(r => r.ok);',
+      'const rs = await Promise.all([url].map(x => fetch(x))); return rs.map(r => r.text());',
+    ],
+    ['ctx.waitUntil(fetch(url));', 'ctx.waitUntil(fetch(url).then(r => r.body?.cancel()));'],
+  ]);
+});
+
+test('follows local aliases without counting metadata as a transfer', (t) => {
+  checkOwnershipPairs(t, [
+    [
+      'async function load() { let r; r = await fetch(url); return r.status; } return load();',
+      'let r; async function load() { r = await fetch(url); } await load(); return r;',
+    ],
+    [
+      'const r = await fetch(url); const get = () => r; return get().status;',
+      'const r = await fetch(url); const get = () => r; return get().text();',
+    ],
+    [
+      'const rs = await Promise.all([fetch(url)]); for (const r of rs) log(r.status);',
+      'const rs = await Promise.all([fetch(url)]); for (const r of rs) await r.text();',
+    ],
+    ['let r; r = await fetch(url); log(r.ok);', 'let r; r = await fetch(url); return r.text();'],
+    [
+      'let r = await fetch(url); r = other; return r.text();',
+      'let r = await fetch(url); await r.text(); r = other; return r.text();',
+    ],
+    [
+      'const box = { data: await fetch(url) }; return box.data.status;',
+      'const box = { data: await fetch(url) }; return box.data.text();',
+    ],
+    [
+      'const pass = x => x; return pass(await fetch(url)).headers;',
+      'const pass = x => x; return pass(await fetch(url)).json();',
+    ],
+    [
+      'const read = x => x.headers.get("age"); return read(await fetch(url));',
+      'const read = x => x.bytes(); return read(await fetch(url));',
+    ],
+    [
+      'let {status = 0} = await fetch(url); status++;',
+      'const {body = null} = await fetch(url); await body?.cancel();',
+    ],
+    ['console.log(await fetch(url));', 'console.log(await (await fetch(url)).text());'],
+    [
+      'return Response.json(await fetch(url));',
+      'return Response.json(await (await fetch(url)).json());',
+    ],
+    [
+      'const r = await fetch(url); return Response.json({ ok: r.ok }, r);',
+      'const r = await fetch(url); await r.text(); return Response.json({ ok: r.ok }, r);',
+    ],
+    [
+      'const r = await fetch(url); return JSON.stringify(r.body);',
+      'const r = await fetch(url); return JSON.stringify(await r.text());',
+    ],
+  ]);
+});
+
+test('tracks stream wrappers, iterators and the status of a possible body', (t) => {
+  checkOwnershipPairs(
+    t,
+    [
+      [
+        'const Reply = Response; return new Reply(null, r);',
+        'return new globalThis.Response(r.body, r);',
+      ],
+      [
+        'const copy = new Response(r.body, r); return copy.status;',
+        'const copy = new Response(r.body, r); return copy.text();',
+      ],
+      [
+        'const reader = r.body.getReader(); reader.releaseLock();',
+        'const reader = r.body.getReader(); await reader.cancel();',
+      ],
+      ['return r.body && r.status;', 'return r.body && r.text();'],
+      ['r.body.values();', 'for await (const chunk of r.body.values()) { return chunk; }'],
+      [
+        'r.body[Symbol.asyncIterator]();',
+        'for await (const chunk of r.body[Symbol.asyncIterator]()) { log(chunk); }',
+      ],
+      [
+        'for await (const chunk of r.body.values({ preventCancel: true })) { return chunk; }',
+        'for await (const chunk of r.body.values({ preventCancel: true })) { log(chunk); }',
+      ],
+      [
+        'if ([204, 400].includes(r.status)) return; return r;',
+        'if ([204, 304].includes(r.status)) return; return r;',
+      ],
+      [
+        'const status = 301; if (r.status === status) return; return r;',
+        'const status = 304; if (r.status === status) return; return r;',
+      ],
+    ].map((pair) => pair.map((body) => `const r = await fetch(url); ${body}`)),
+  );
+});
+
+test('distinguishes global and Worker fetch aliases from local values', (t) => {
+  checkOwnershipPairs(t, [
+    [
+      'let send = fetch; await send(url);',
+      'let send = fetch; send = async () => new Response(); await send(url);',
+    ],
+    [
+      'const { fetch: send } = globalThis; await send(url);',
+      'const globalThis = { fetch: String }; const { fetch: send } = globalThis; await send(url);',
+    ],
+    [
+      'type fetch = Response; const r: fetch = await fetch(url); return r.url;',
+      'async function local(fetch) { { type fetch = Response; await fetch(url); } } await local(String);',
+    ],
+    [
+      'const bindings = env; const { AUTH: auth } = bindings; await auth.fetch(url);',
+      'const { AUTH: auth } = env; return (await auth.fetch(url)).text();',
+    ],
+    [
+      'const svc = this.env.AUDIT; await svc.fetch(url);',
+      'const svc = this.env.AUDIT; await svc.fetch(url, {method: "HEAD"});',
+    ],
+    [
+      'const Reply = globalThis.Response; const r = await fetch(url); return new Reply(null, r);',
+      'const Reply = globalThis.Response; const r = await fetch(url); return new Reply(r.body, r);',
+    ],
+    [
+      'const key = "clone" as const; return (await fetch(url))[key]().text();',
+      'const key = "text" as const; return (await fetch(url))[key]();',
+    ],
+  ]);
+});
+
+test('uses only definite method assignments before fetch', (t) => {
+  checkOwnershipPairs(t, [
+    [
+      'const init = {method: "HEAD"}; init.method = "GET"; return (await fetch(url, init)).status;',
+      'const init = {method: "GET"}; init.method = "HEAD"; return (await fetch(url, init)).status;',
+    ],
+    [
+      'const init = {method: "HEAD"}; if (flag) init.method = "GET"; await fetch(url, init);',
+      'const init = {method: "HEAD"}; await fetch(url, init); init.method = "GET";',
+    ],
+    [
+      'const init = {method: "GET"}; if (flag) init.method = "HEAD"; await fetch(url, init);',
+      'const init = {method: "GET"}; init.method = "HEAD"; await fetch(url, init); init.method = "GET";',
+    ],
+  ]);
+});
+
+test('inherits HEAD through requests and clones unless overridden', (t) => {
+  checkOwnershipPairs(t, [
+    [
+      'const req = new Request(url, {method: "HEAD"}); await fetch(req, {method: "GET"});',
+      'const req = new Request(url, {method: "HEAD"}); await fetch(req, {headers: {accept: "*/*"}});',
+    ],
+    [
+      'const Req = globalThis.Request; await fetch(new Req(url, {method: "GET"}).clone());',
+      'const Req = globalThis.Request; await fetch(new Req(url, {method: "head"}).clone());',
+    ],
+    [
+      'const init = {method: "HEAD"}; await fetch(url, {...init, method: "GET"});',
+      'const init = {method: "HEAD"}; await fetch(url, {...init, redirect: "manual"});',
+    ],
+    [
+      'await fetch(url, {method: "HEAD", ...env.options});',
+      'await fetch(url, {...env.options, method: "HEAD"});',
+    ],
+    [
+      'await globalThis[`fetch`](url, {[`method`]: `GET`});',
+      'await globalThis[`fetch`](url, {[`method`]: `HEAD`});',
+    ],
+  ]);
+});
+
+test('distinguishes a conditional acquisition from a conditional use of an existing response', (t) => {
+  checkOwnershipPairs(t, [
+    [
+      'const r = flag ? await fetch(url) : null; return r?.status;',
+      'const r = flag ? await fetch(url) : null; return r?.text();',
+    ],
+    [
+      'const r = flag && await fetch(url); return r && r.ok;',
+      'const r = flag && await fetch(url); return r && r.text();',
+    ],
+    [
+      'const r = await fetch(url); return (flag ? r : r).status;',
+      'const r = await fetch(url); return (flag ? r : r).text();',
+    ],
+    [
+      'const r = await fetch(url); return (flag ? r : other).text();',
+      'const r = await fetch(url); const alias = r; return (flag ? r : alias).text();',
+    ],
+    [
+      'const r = flag ? await fetch(url) : other; return r.status;',
+      'const r = flag ? await fetch(url) : other; return r.text();',
+    ],
+    ['this.ctx.waitUntil(fetch(url));', 'this.ctx.waitUntil(fetch(url).then(r => r.text()));'],
+  ]);
+});
