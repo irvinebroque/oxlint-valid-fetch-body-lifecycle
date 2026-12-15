@@ -1,5 +1,5 @@
 import { globalValue, isOutboundFetch, staticKey } from './fetch-source.mjs';
-import { owner } from './flow.mjs';
+import { contains, owner, same } from './flow.mjs';
 import { canAbandon } from './ownership-flow.mjs';
 import {
   each,
@@ -219,6 +219,22 @@ function abandoned(source, start, initial, parameter = false, budget = { remaini
     // For a pending body, the left side of && is just a truthiness test.
     if (parent.type === 'LogicalExpression' && parent.left === value && parent.operator === '&&')
       return;
+    // If the acquisition itself is in an arm, only that arm can leave this
+    // body pending. A pre-existing body must be selected on *both* arms to
+    // follow the result as an unconditional alias of that body.
+    if (
+      parent.type === 'ConditionalExpression' &&
+      parent.test !== value &&
+      (contains(value, start) || same(source, parent.consequent, parent.alternate))
+    ) {
+      return follow(parent, kind);
+    }
+    if (parent.type === 'LogicalExpression' && contains(value, start)) {
+      return follow(parent, kind);
+    }
+    if (parent.type === 'SequenceExpression' && value === parent.expressions.at(-1)) {
+      return follow(parent, kind);
+    }
     let expr = value;
     while (
       (expr.parent.type === 'ConditionalExpression' && expr !== expr.parent.test) ||

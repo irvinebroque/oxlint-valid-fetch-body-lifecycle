@@ -86,7 +86,9 @@ export function observes(source, callee, kind) {
   if (receiver === 'Object') return ['keys', 'entries', 'values', 'is'].includes(method);
   // Extending the task's lifetime doesn't consume its fulfillment value.
   if (method === 'waitUntil' && kind.promise) {
-    return ['ctx', 'context', 'executionCtx'].includes(unwrap(callee.object)?.name);
+    const ctx = unwrap(callee.object);
+    const name = ctx?.object?.type === 'ThisExpression' ? staticKey(source, ctx) : ctx?.name;
+    return ['ctx', 'context', 'executionCtx'].includes(name);
   }
   return ['Boolean', 'String', 'Number'].includes(globalValue(source, callee));
 }

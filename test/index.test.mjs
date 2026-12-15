@@ -583,3 +583,29 @@ test('inherits HEAD through requests and clones unless overridden', (t) => {
     ],
   ]);
 });
+
+test('distinguishes a conditional acquisition from a conditional use of an existing response', (t) => {
+  checkOwnershipPairs(t, [
+    [
+      'const r = flag ? await fetch(url) : null; return r?.status;',
+      'const r = flag ? await fetch(url) : null; return r?.text();',
+    ],
+    [
+      'const r = flag && await fetch(url); return r && r.ok;',
+      'const r = flag && await fetch(url); return r && r.text();',
+    ],
+    [
+      'const r = await fetch(url); return (flag ? r : r).status;',
+      'const r = await fetch(url); return (flag ? r : r).text();',
+    ],
+    [
+      'const r = await fetch(url); return (flag ? r : other).text();',
+      'const r = await fetch(url); const alias = r; return (flag ? r : alias).text();',
+    ],
+    [
+      'const r = flag ? await fetch(url) : other; return r.status;',
+      'const r = flag ? await fetch(url) : other; return r.text();',
+    ],
+    ['this.ctx.waitUntil(fetch(url));', 'this.ctx.waitUntil(fetch(url).then(r => r.text()));'],
+  ]);
+});
