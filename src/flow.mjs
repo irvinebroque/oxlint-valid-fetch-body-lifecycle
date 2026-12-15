@@ -13,7 +13,7 @@ export function owner(node) {
   return node;
 }
 
-function contains(parent, child) {
+export function contains(parent, child) {
   return parent && child && parent.range[0] <= child.range[0] && child.range[1] <= parent.range[1];
 }
 

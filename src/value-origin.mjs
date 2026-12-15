@@ -89,3 +89,17 @@ export function sameSlot(source, left, read) {
   }
   return sameSlot(source, unwrap(left.object), right.object);
 }
+
+export const methods = new Set(['text', 'json', 'arrayBuffer', 'bytes', 'blob', 'formData']);
+
+export function fetchCall(source, call) {
+  if (call?.type !== 'CallExpression') {
+    return false;
+  }
+  const callee = origin(source, call.callee);
+  return (
+    globalName(source, callee) === 'fetch' ||
+    (propertyName(callee) === 'fetch' &&
+      ['globalThis', 'self', 'window'].includes(globalName(source, origin(source, callee.object))))
+  );
+}

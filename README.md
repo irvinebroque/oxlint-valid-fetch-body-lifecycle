@@ -1,6 +1,9 @@
 # oxlint-valid-fetch-body-lifecycle
 
-Oxlint JS plugin that prevents double consumption of Fetch `Request`/`Response` bodies, cloning an already-consumed body, and leaving a fresh body clone unowned across an unrelated `await`.
+Oxlint JS plugin with two independently configurable rules:
+
+- `valid-fetch-body-lifecycle` prevents double consumption of Fetch `Request`/`Response` bodies, cloning an already-consumed body, and leaving a fresh body clone unowned across an unrelated `await`.
+- `no-unconsumed-fetch-body` checks that the original response body from an outbound `fetch` is read, canceled, or handed off on every path.
 
 ## The Problem
 
@@ -9,6 +12,7 @@ Fetch `Request` and `Response` bodies are single-use `ReadableStream` instances.
 1. **Double body consumption**: Calling `text()`, `json()`, `arrayBuffer()`, `bytes()`, `blob()`, or `formData()` more than once on the same `Request` or `Response` — whether directly, through an alias, or via a helper function — throws `TypeError: Body is unusable` (or `Body has already been used`) in production.
 2. **Cloning after a read**: Calling `.clone()` after the body has already been read fails with the same `TypeError` because the underlying stream is already disturbed or locked.
 3. **Unowned body clones across `await`**: Calling `.clone()` tees the underlying `ReadableStream` into two branches backed by a shared internal buffer. If a fresh clone sits unused across an unrelated `await` that rejects, neither caller nor callee cancels or drains that branch — buffering memory, pinning sockets open, and triggering stalled-body warnings or connection-pool exhaustion in runtimes like Cloudflare Workers, Node/Undici, and Deno.
+4. **Abandoned fetch responses**: Reading `ok`, `status`, or `headers` does not consume the response body. An ignored fetch or an early return on an HTTP error can leave the stream open even if the success path reads it.
 
 ## Problematic Code
 
@@ -72,6 +76,21 @@ async function checkAndSave(res: Response) {
 }
 ```
 
+### Ignoring a response or abandoning it on an error path
+
+```ts
+async function load(url: string) {
+  const res = await fetch(url); // Error: the throw below leaves this body unclaimed
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function check(url: string) {
+  await fetch(url); // Error: awaiting the response is not enough
+  return (await fetch(url)).status; // Error: metadata only
+}
+```
+
 ## Safe Alternatives
 
 ### Reuse the decoded value or clone before the first read
@@ -118,6 +137,35 @@ async function cacheWhileReading(res: Response, cache: Cache, key: Request) {
 }
 ```
 
+### Read, cancel, or transfer the original fetch response
+
+```ts
+async function load(url: string) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+async function proxy(url: string, env: Env) {
+  const res = await env.MY_SERVICE.fetch(url);
+  return new Response(res.body, res); // Or simply return res
+}
+
+async function check(url: string) {
+  return (await fetch(url, { method: 'HEAD' })).status;
+}
+```
+
+### What `no-unconsumed-fetch-body` tracks
+
+- The rule recognizes global `fetch` (including `globalThis.fetch`, `self.fetch`, and `window.fetch`) and the Workers service-binding convention `env.NAME.fetch` or `this.env.NAME.fetch`. It ignores shadowed globals, arbitrary `client.fetch()` methods, and requests with a statically visible `HEAD` method. The `env` convention is a syntax heuristic, not a type check.
+- It follows stable local aliases of the promise, response, and stream, including the response parameter of an inline `.then()` callback. Calling a body reader (`text`, `json`, `arrayBuffer`, `bytes`, `blob`, or `formData`), canceling the stream, or handing it to a reader or pipeline counts. Reading a clone does **not** consume the original.
+- It checks explicit branches, `return`, `throw`, fallthrough, and `finally` cleanup. It doesn't infer implicit exceptions, rejected promises, or all possible combinations of guards and loop iterations.
+- This is a local ownership check, not a proof that a stream drains. Returning or storing the value, passing it to another function, or delegating to a named `.then()` callback can transfer ownership. It doesn't verify those consumers or follow reassignments and opaque callbacks. Dynamic request methods and indirect service bindings may need manual review.
+
 ## Usage
 
 Install the plugin alongside `oxlint`:
@@ -126,26 +174,28 @@ Install the plugin alongside `oxlint`:
 npm install --save-dev oxlint oxlint-valid-fetch-body-lifecycle
 ```
 
-Add it to your `.oxlintrc.json`:
+Add either or both rules to your `.oxlintrc.json`. The new rule is opt-in: keeping just `valid-fetch-body-lifecycle` preserves the previous behavior.
 
 ```json
 {
   "jsPlugins": ["oxlint-valid-fetch-body-lifecycle"],
   "rules": {
-    "oxlint-valid-fetch-body-lifecycle/valid-fetch-body-lifecycle": "error"
+    "oxlint-valid-fetch-body-lifecycle/valid-fetch-body-lifecycle": "error",
+    "oxlint-valid-fetch-body-lifecycle/no-unconsumed-fetch-body": "error"
   }
 }
 ```
 
-You can also import the standalone rule programmatically to compose it into a custom plugin:
+You can also import the rules programmatically to compose them into a custom plugin:
 
 ```js
-import { rule } from 'oxlint-valid-fetch-body-lifecycle';
+import { rule, noUnconsumedFetchBody } from 'oxlint-valid-fetch-body-lifecycle';
 
 export default {
   meta: { name: 'my-plugin' },
   rules: {
     'valid-fetch-body-lifecycle': rule,
+    'no-unconsumed-fetch-body': noUnconsumedFetchBody,
   },
 };
 ```
