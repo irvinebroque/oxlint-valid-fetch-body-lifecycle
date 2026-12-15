@@ -1,4 +1,10 @@
-import { globalValue, isOutboundFetch, staticKey } from './fetch-source.mjs';
+import {
+  collectAlias,
+  globalValue,
+  isOutboundFetch,
+  possibleFetch,
+  staticKey,
+} from './fetch-source.mjs';
 import { contains, owner, same } from './flow.mjs';
 import { canAbandon } from './ownership-flow.mjs';
 import {
@@ -20,9 +26,9 @@ const metadata = new Set(['ok', 'status', 'bodyUsed', 'settledStatus']);
 
 // Mark the actual use, not the declaration: a handoff in one arm of an if
 // says nothing about ownership in the other arm. A clone is a different body.
-function abandoned(source, start, initial, parameter = false, budget = { remaining: 32 }) {
+function abandoned(source, start, initial, analysis, parameter = false) {
   // Recursive or unusually deep helpers are opaque potential owners.
-  if (--budget.remaining < 0) return false;
+  if (--analysis.remaining < 0) return false;
   const loops = new Map();
   const handoffs = new Set();
   const returns = new Set();
@@ -131,7 +137,7 @@ function abandoned(source, start, initial, parameter = false, budget = { remaini
     if (!param) return;
     const output = forwarded(source, fn, param, kind);
     if (output && !metadata.has(output.promise ?? output)) return follow(use, wrap(output));
-    if (!abandoned(source, param, kind, true, budget)) claim(value);
+    if (!abandoned(source, param, kind, analysis, true)) claim(value);
   }
 
   function member(value, kind, node) {
@@ -299,7 +305,16 @@ function abandoned(source, start, initial, parameter = false, budget = { remaini
   } else {
     follow(start, initial);
   }
-  return canAbandon(source, start, { handoffs, returns, values, parameter, calls, loops });
+  return canAbandon(source, start, {
+    handoffs,
+    returns,
+    values,
+    parameter,
+    calls,
+    loops,
+    scope,
+    prefixes: analysis.prefixes,
+  });
 }
 
 export const noUnconsumedFetchBody = {
@@ -316,17 +331,37 @@ export const noUnconsumedFetchBody = {
     if (!source.text.includes('fetch') && !mayEscapeLetter(source.text)) {
       return {};
     }
+    // Neither AST nodes nor lexical identities may be shared between files.
+    const prefixes = new WeakMap();
+    const callees = new WeakMap();
+    const aliases = new Set(['fetch']);
+    const candidates = [];
     return {
+      VariableDeclarator(node) {
+        collectAlias(node, aliases);
+      },
       CallExpression(node) {
-        if (!isOutboundFetch(source, node)) return;
-        const map = mappedFetch(source, owner(node), node);
-        const response = promise('response');
-        if (abandoned(source, map ?? node, map ? slot(each, response) : response)) {
-          context.report({
-            node,
-            message:
-              'This fetch response body may be left unconsumed. Read it, cancel it with response.body?.cancel(), or hand it off on every path.',
-          });
+        if (possibleFetch(node.callee)) candidates.push(node);
+      },
+      // A closure may refer to an alias declared later. Finish the index
+      // before asking Oxlint for lexical scopes (expensive on first use).
+      'Program:exit'() {
+        for (const node of candidates) {
+          if (!isOutboundFetch(source, node, aliases, callees)) continue;
+          const map = mappedFetch(source, owner(node), node);
+          const response = promise('response');
+          if (
+            abandoned(source, map ?? node, map ? slot(each, response) : response, {
+              prefixes,
+              remaining: 32,
+            })
+          ) {
+            context.report({
+              node,
+              message:
+                'This fetch response body may be left unconsumed. Read it, cancel it with response.body?.cancel(), or hand it off on every path.',
+            });
+          }
         }
       },
     };
