@@ -1,4 +1,5 @@
 import { propertyName } from './ast.mjs';
+import { owner } from './flow.mjs';
 import { origin, unwrap } from './value-origin.mjs';
 
 function literal(source, expression) {
@@ -33,6 +34,17 @@ function runtimeBinding(source, id) {
   }
 }
 
+function stableDeclaration(variable) {
+  if (variable?.defs.length !== 1) return;
+  const { node, parent } = variable.defs[0];
+  if (node.type !== 'VariableDeclarator' || !node.init) return;
+  if (
+    parent.kind === 'const' ||
+    (parent.kind === 'let' && !variable.references.some((ref) => !ref.init && ref.isWrite()))
+  )
+    return node;
+}
+
 // Recover a short property path through stable aliases and object destructuring.
 // For Workers only, env is a conventional root even when it is a parameter.
 function path(source, expression, workers = false) {
@@ -49,15 +61,9 @@ function path(source, expression, workers = false) {
     if (node.type !== 'Identifier') break;
     const variable = runtimeBinding(source, node);
     if (!variable || (workers && node.name === 'env')) return [node.name, ...keys.reverse()];
-    if (seen.has(variable) || variable.defs.length !== 1) break;
+    const decl = stableDeclaration(variable);
+    if (!decl || seen.has(variable)) break;
     seen.add(variable);
-    const { node: decl, parent } = variable.defs[0];
-    if (decl.type !== 'VariableDeclarator' || !decl.init) break;
-    if (
-      parent.kind !== 'const' &&
-      (parent.kind !== 'let' || variable.references.some((ref) => !ref.init && ref.isWrite()))
-    )
-      break;
     if (decl.id.type === 'ObjectPattern') {
       const prop = decl.id.properties.find((p) => p.value?.name === node.name);
       if (!prop) break;
@@ -79,9 +85,44 @@ export function globalValue(source, expression) {
   return globalKey(path(source, expression));
 }
 
+// Only a standalone assignment in the declaration's block is certain. A
+// conditional write invalidates an earlier HEAD without establishing a new one.
+function methodWrite(source, id) {
+  if (id?.type !== 'Identifier') return;
+  const variable = runtimeBinding(source, id);
+  const decl = stableDeclaration(variable);
+  if (decl?.id.type !== 'Identifier' || unwrap(decl.init).type !== 'ObjectExpression') return;
+  const block = decl.parent.parent;
+  const scope = owner(id);
+  if (!['BlockStatement', 'Program'].includes(block.type) || owner(decl) !== scope) return;
+  let latest = -1;
+  let method;
+  for (const { identifier: ref } of variable.references) {
+    const member = ref.parent;
+    if (member.type !== 'MemberExpression' || member.object !== ref) continue;
+    const write = member.parent;
+    if (write.type !== 'AssignmentExpression' || write.left !== member) continue;
+    if (write.range[1] > id.range[0] || write.range[0] < latest || owner(write) !== scope) continue;
+    const key = staticKey(source, member);
+    if (key !== 'method' && key !== undefined) continue;
+    latest = write.range[0];
+    method =
+      key === 'method' &&
+      write.operator === '=' &&
+      write.parent.type === 'ExpressionStatement' &&
+      write.parent.parent === block
+        ? write.right
+        : null;
+  }
+  return method;
+}
+
 // Return the winning method expression, undefined if absent, or null if an
 // unknown property could override it. Only absence permits HEAD inheritance.
-function methodProperty(source, init, seen = new Set()) {
+function methodProperty(source, expression, seen = new Set()) {
+  const write = methodWrite(source, unwrap(expression));
+  if (write !== undefined) return write;
+  const init = origin(source, expression);
   if (
     !init ||
     (init.type === 'Literal' && init.value === null) ||
@@ -93,7 +134,7 @@ function methodProperty(source, init, seen = new Set()) {
   for (let i = init.properties.length - 1; i >= 0; i--) {
     const prop = init.properties[i];
     if (prop.type === 'SpreadElement') {
-      const method = methodProperty(source, origin(source, prop.argument), seen);
+      const method = methodProperty(source, prop.argument, seen);
       if (method !== undefined) return method;
     } else {
       const key = staticKey(source, prop);
@@ -107,7 +148,7 @@ function isHead(source, call) {
   const seen = new Set();
   while (!seen.has(call)) {
     seen.add(call);
-    const method = methodProperty(source, origin(source, call.arguments[1]));
+    const method = methodProperty(source, call.arguments[1]);
     if (method !== undefined && globalValue(source, method) !== 'undefined') {
       return /^head$/iu.test(literal(source, method));
     }

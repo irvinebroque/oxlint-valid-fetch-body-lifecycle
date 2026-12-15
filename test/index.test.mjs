@@ -559,6 +559,23 @@ test('distinguishes global and Worker fetch aliases from local values', (t) => {
   ]);
 });
 
+test('uses only definite method assignments before fetch', (t) => {
+  checkOwnershipPairs(t, [
+    [
+      'const init = {method: "HEAD"}; init.method = "GET"; return (await fetch(url, init)).status;',
+      'const init = {method: "GET"}; init.method = "HEAD"; return (await fetch(url, init)).status;',
+    ],
+    [
+      'const init = {method: "HEAD"}; if (flag) init.method = "GET"; await fetch(url, init);',
+      'const init = {method: "HEAD"}; await fetch(url, init); init.method = "GET";',
+    ],
+    [
+      'const init = {method: "GET"}; if (flag) init.method = "HEAD"; await fetch(url, init);',
+      'const init = {method: "GET"}; init.method = "HEAD"; await fetch(url, init); init.method = "GET";',
+    ],
+  ]);
+});
+
 test('inherits HEAD through requests and clones unless overridden', (t) => {
   checkOwnershipPairs(t, [
     [
