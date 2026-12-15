@@ -1,5 +1,6 @@
 import { contains, owner } from './flow.mjs';
-import { binding, unwrap } from './value-origin.mjs';
+import { propertyName } from './ast.mjs';
+import { binding, origin, unwrap } from './value-origin.mjs';
 
 // Each completion (next, return, throw, etc.) carries alternatives for the
 // guards still in force. Keep a small bound, then retain only common facts.
@@ -42,10 +43,10 @@ function record(paths, key, value) {
 
 const reverse = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
 
-function compare(values, paths, left, operator, right, truth) {
+function compare(source, values, paths, left, operator, right, truth) {
   if (!paths) return;
-  left = unwrap(left);
-  right = unwrap(right);
+  left = origin(source, left);
+  right = origin(source, right);
   if (left.type === 'Literal') {
     [left, right] = [right, left];
     operator = reverse[operator] ?? operator;
@@ -55,6 +56,7 @@ function compare(values, paths, left, operator, right, truth) {
   const value = right.value;
   if (['===', '!==', '==', '!='].includes(operator)) {
     const equal = truth === operator.startsWith('=');
+    if (kind === 'settledStatus') return (value === 'fulfilled') === equal ? paths : undefined;
     if (kind === 'body' && value === null) return equal ? undefined : paths;
     if (typeof value === 'boolean') {
       if (kind === 'bodyUsed') return value === equal ? undefined : paths;
@@ -76,10 +78,11 @@ function compare(values, paths, left, operator, right, truth) {
   return paths;
 }
 
-export function canAbandon(source, start, { handoffs, returns, values, parameter, calls }) {
+export function canAbandon(source, start, { handoffs, returns, values, parameter, calls, loops }) {
   const scope = owner(start);
   const relevant = new Set();
   for (const event of [start, ...handoffs, ...returns, ...calls.keys()]) {
+    if (!contains(scope, event)) return false;
     for (let node = event; node !== scope && !relevant.has(node); node = node.parent) {
       relevant.add(node);
     }
@@ -98,7 +101,34 @@ export function canAbandon(source, start, { handoffs, returns, values, parameter
     }
     if (test.type === 'Literal') return Boolean(test.value) === truth ? paths : undefined;
     if (test.type === 'BinaryExpression') {
-      return compare(values, paths, test.left, test.operator, test.right, truth);
+      return compare(source, values, paths, test.left, test.operator, test.right, truth);
+    }
+    if (
+      test.type === 'CallExpression' &&
+      propertyName(test.callee) === 'includes' &&
+      test.arguments.length === 1 &&
+      values.get(unwrap(test.arguments[0])) === 'status'
+    ) {
+      const array = origin(source, test.callee.object);
+      if (
+        array?.type === 'ArrayExpression' &&
+        array.elements.every((el) => el?.type === 'Literal')
+      ) {
+        let result = truth ? undefined : paths;
+        for (const item of array.elements) {
+          const match = compare(
+            source,
+            values,
+            truth ? paths : result,
+            test.arguments[0],
+            '===',
+            item,
+            truth,
+          );
+          result = truth ? union(result, match) : match;
+        }
+        return result;
+      }
     }
     const kind = values.get(test);
     // On a pending path the body exists and is not already used.
@@ -193,8 +223,19 @@ export function canAbandon(source, start, { handoffs, returns, values, parameter
         const entries = new Map();
         for (const arm of node.cases) {
           if (arm.test) {
-            entries.set(arm, compare(values, unmatched, node.discriminant, '===', arm.test, true));
-            unmatched = compare(values, unmatched, node.discriminant, '===', arm.test, false);
+            entries.set(
+              arm,
+              compare(source, values, unmatched, node.discriminant, '===', arm.test, true),
+            );
+            unmatched = compare(
+              source,
+              values,
+              unmatched,
+              node.discriminant,
+              '===',
+              arm.test,
+              false,
+            );
           }
         }
         let result = {};
@@ -221,8 +262,31 @@ export function canAbandon(source, start, { handoffs, returns, values, parameter
         const entry = visit(node.right ?? node.init, paths).next;
         const tested = node.test && node.type !== 'DoWhileStatement';
         const first = tested ? visit(node.test, entry).next : entry;
-        const body = visit(node.body, tested ? assume(first, node.test, true) : first);
-        const skipped = tested ? assume(first, node.test, false) : node.right ? first : undefined;
+        const iterable = node.type === 'ForOfStatement' ? origin(source, node.right) : undefined;
+        const elements = iterable?.type === 'ArrayExpression' ? iterable.elements : undefined;
+        const nonempty =
+          loops.get(node) === 'element' || elements?.some((el) => el?.type !== 'SpreadElement');
+        const entered = tested
+          ? assume(first, node.test, true)
+          : elements?.length === 0
+            ? undefined
+            : first;
+        const body = visit(node.body, entered);
+        if (loops.get(node) === 'drain') {
+          // With preventCancel, normal exhaustion drains the stream; leaving
+          // via break, return or throw does not automatically cancel it.
+          return {
+            next: body.break,
+            return: body.return,
+            throw: body.throw,
+            transfer: body.transfer,
+          };
+        }
+        const skipped = tested
+          ? assume(first, node.test, false)
+          : node.right && !nonempty
+            ? first
+            : undefined;
         body.next = union(union(body.next, body.break), union(body.continue, skipped));
         delete body.break;
         delete body.continue;

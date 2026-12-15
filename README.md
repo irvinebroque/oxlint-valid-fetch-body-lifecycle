@@ -161,10 +161,12 @@ async function check(url: string) {
 
 ### What `no-unconsumed-fetch-body` tracks
 
-- The rule recognizes global `fetch` (including `globalThis.fetch`, `self.fetch`, and `window.fetch`) and the Workers service-binding convention `env.NAME.fetch` or `this.env.NAME.fetch`. It ignores shadowed globals, arbitrary `client.fetch()` methods, and requests with a statically visible `HEAD` method. The `env` convention is a syntax heuristic, not a type check.
-- It follows stable local aliases of the promise, response, and stream, including the response parameter of an inline `.then()` callback. Calling a body reader (`text`, `json`, `arrayBuffer`, `bytes`, `blob`, or `formData`), canceling the stream, or handing it to a reader or pipeline counts. Reading a clone does **not** consume the original.
-- It checks explicit branches, `return`, `throw`, fallthrough, and `finally` cleanup. It doesn't infer implicit exceptions, rejected promises, or all possible combinations of guards and loop iterations.
-- This is a local ownership check, not a proof that a stream drains. Returning or storing the value, passing it to another function, or delegating to a named `.then()` callback can transfer ownership. It doesn't verify those consumers or follow reassignments and opaque callbacks. Dynamic request methods and indirect service bindings may need manual review.
+- **Which calls?** Global `fetch` (also `globalThis.fetch`, `self.fetch`, and `window.fetch`), and Workers-style `env.NAME.fetch` or `this.env.NAME.fetch`. Stable aliases and destructured bindings are supported. Shadowed globals and arbitrary `client.fetch()` methods are ignored. The `env` convention is a syntax heuristic, not a type check.
+- **When is there a body?** A statically visible `HEAD` method, including one inherited from a `Request`, is exempt unless overridden. The rule recognizes body-presence guards and null-body statuses (101, 204, 205, 304). It checks explicit branches, fallthrough, `return`, `throw`, and `finally`. A `finally` that replaces a return can prevent the caller from receiving the response.
+- **Who owns it?** The rule follows simple local aliases, object fields, array positions, `.then()` handlers, local helpers, and static inputs to `Promise.resolve`, `Promise.all`, and `Promise.allSettled`. Logging, JSON serialization, passing the response as `ResponseInit`, and `ctx.waitUntil(fetch(url))` do not consume a body. Reading a clone does **not** consume the original.
+- **What counts?** Calling `text`, `json`, `arrayBuffer`, `bytes`, `blob`, or `formData`; canceling; reading, iterating, or piping the stream; or transferring ownership. A new `Response` wrapping the same stream must itself be read or handed off. An async iterator normally cancels on early exit, but not with `preventCancel: true`.
+
+This is a local check, not proof that a stream drains. Returning a resource, throwing a response to an outer handler, or passing it to an opaque consumer can transfer ownership. The rule doesn't verify external callbacks, dynamic property writes, every loop iteration, implicit exceptions, or rejected promises. It bounds guard alternatives and local helper analysis, so complex control flow, indirect service bindings, and dynamic request methods can still lead to missed or unnecessary reports.
 
 ## Usage
 
